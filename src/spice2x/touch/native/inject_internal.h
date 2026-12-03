@@ -11,6 +11,7 @@ namespace nativetouch::inject {
     };
 
     bool initialize_touch_injection();
+    bool is_software_injection();
     void initialize_synthetic_touch();
     void refresh_contact_lifetime();
 

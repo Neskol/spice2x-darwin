@@ -279,7 +279,7 @@ void rawinput::RawInputManager::devices_scan_midi() {
         // add device to list
         midi_device.mutex = new std::mutex();
         midi_device.mutex_out = new std::mutex();
-        auto &device = this->devices.emplace_back(midi_device);
+        auto &device = this->append_device_locked(midi_device);
 
         // notify add
         for (auto &cb : this->callback_add) {

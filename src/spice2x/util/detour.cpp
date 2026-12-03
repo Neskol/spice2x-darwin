@@ -1,5 +1,6 @@
 #include "detour.h"
 
+#include <cstddef>
 #include <mutex>
 
 #include "external/minhook/include/MinHook.h"
@@ -127,6 +128,29 @@ static bool has_pe_header(HMODULE module) {
     return dos_headers->e_magic == IMAGE_DOS_SIGNATURE;
 }
 
+#ifdef SPICE64
+static bool has_x64_imports(HMODULE module, const IMAGE_NT_HEADERS64 &headers) {
+    if (headers.FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) {
+        return false;
+    }
+
+    // ARM64EC can identify as AMD64. Its native callers need an exit thunk
+    // to call an x64 function, which a direct IAT replacement cannot supply.
+    const auto &optional = headers.OptionalHeader;
+    if (optional.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
+        return true;
+    }
+    const auto &directory = optional.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
+    constexpr auto metadata_end = offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, CHPEMetadataPointer) + sizeof(ULONGLONG);
+    if (directory.VirtualAddress == 0 || directory.Size < metadata_end) {
+        return true;
+    }
+    const auto config = reinterpret_cast<const IMAGE_LOAD_CONFIG_DIRECTORY64 *>(
+            pe_offset(module, directory.VirtualAddress));
+    return config->Size < metadata_end || config->CHPEMetadataPointer == 0;
+}
+#endif
+
 void **detour::iat_find(const char *function, HMODULE module, const char *iid_name) {
 
     // check module
@@ -144,6 +168,11 @@ void **detour::iat_find(const char *function, HMODULE module, const char *iid_na
 
     // get import table
     const auto nt_headers = reinterpret_cast<IMAGE_NT_HEADERS *>(pe_offset(module, pImgDosHeaders->e_lfanew));
+#ifdef SPICE64
+    if (!has_x64_imports(module, *nt_headers)) {
+        return nullptr;
+    }
+#endif
     const auto data_dir = &nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     const auto import_table = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(pe_offset(module, data_dir->VirtualAddress));
 
@@ -210,6 +239,11 @@ void **detour::iat_find_ordinal(const char *iid_name, DWORD ordinal, HMODULE mod
 
     // get import table
     const auto nt_headers = reinterpret_cast<IMAGE_NT_HEADERS *>(pe_offset(module, pImgDosHeaders->e_lfanew));
+#ifdef SPICE64
+    if (!has_x64_imports(module, *nt_headers)) {
+        return nullptr;
+    }
+#endif
     const auto data_dir = &nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     const auto import_table = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(pe_offset(module, data_dir->VirtualAddress));
 
@@ -267,6 +301,11 @@ void **detour::iat_find_proc(const char *iid_name, void *proc, HMODULE module) {
 
     // get import table
     const auto nt_headers = reinterpret_cast<IMAGE_NT_HEADERS *>(pe_offset(module, pImgDosHeaders->e_lfanew));
+#ifdef SPICE64
+    if (!has_x64_imports(module, *nt_headers)) {
+        return nullptr;
+    }
+#endif
     const auto data_dir = &nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     const auto import_table = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(pe_offset(module, data_dir->VirtualAddress));
 

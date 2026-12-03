@@ -146,6 +146,19 @@ namespace nativetouch::inject {
         return post_synthetic_touch(window, position, message);
     }
 
+    // inject a point expressed in screen coordinates directly onto the injection window
+    bool inject_synthetic_touch_screen(POINT screen_position, bool down) {
+        const auto window = prepare_synthetic_touch();
+        if (window == nullptr) {
+            return false;
+        }
+
+        const auto message = down
+            ? SyntheticTouchMessage::DownScreenSpace
+            : SyntheticTouchMessage::Up;
+        return post_synthetic_touch(window, screen_position, message);
+    }
+
     // map a logical canvas point onto the live injection window before injecting it
     bool inject_synthetic_touch_from_canvas(POINT position, SIZE canvas, bool down) {
         const auto window = prepare_synthetic_touch();

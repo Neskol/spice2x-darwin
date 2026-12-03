@@ -20,7 +20,7 @@ std::string Light::getDisplayString(rawinput::RawInputManager* manager) {
     }
 
     // get device
-    auto device = manager->devices_get(this->deviceIdentifier);
+    auto device = manager->devices_get_light(this->deviceIdentifier);
     if (!device) {
         return "Device missing (" + index_string + ")";
     }

@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -16,6 +18,7 @@
 #include "games/sdvx/sdvx.h"
 #include "games/mfc/mfc.h"
 #include "hooks/graphics/graphics.h"
+#include "hooks/mac_bridge.h"
 #include "launcher/launcher.h"
 #include "launcher/options.h"
 #include "launcher/signal.h"
@@ -28,6 +31,7 @@
 #include "util/flags_helper.h"
 #include "util/libutils.h"
 #include "util/logging.h"
+#include "util/precise_timer.h"
 #include "util/utils.h"
 #include "util/memutils.h"
 
@@ -96,6 +100,55 @@ static std::atomic_bool SUBSCREEN_PRESENTED_SINCE_LAST_MAIN = false;
 
 // do not mistake the fallback Present below for a game-originated Present.
 static thread_local bool SUBSCREEN_FORCE_REDRAW_IN_PROGRESS = false;
+
+static std::atomic<UINT> D3D9_MAC_PACED_FPS = 0;
+
+static void configure_mac_present_pacing(
+        D3DPRESENT_PARAMETERS *params,
+        const D3DDISPLAYMODEEX *fs_mode) {
+    if (!params || !hooks::mac_bridge::is_connected()) {
+        return;
+    }
+    const UINT interval = params->PresentationInterval;
+    if (interval == D3DPRESENT_INTERVAL_IMMEDIATE) {
+        D3D9_MAC_PACED_FPS.store(0, std::memory_order_relaxed);
+        return;
+    }
+    const UINT kfc_hz = graphics_d3d9_kfc_refresh_override_hz(0);
+    UINT target_hz = kfc_hz > 0
+        ? kfc_hz
+        : (fs_mode && fs_mode->RefreshRate > 0 ? fs_mode->RefreshRate : params->FullScreen_RefreshRateInHz);
+    if (target_hz == 0) {
+        target_hz = GRAPHICS_FORCE_REFRESH > 0 ? GRAPHICS_FORCE_REFRESH : 60;
+    }
+    if (interval == D3DPRESENT_INTERVAL_TWO) {
+        target_hz = std::max<UINT>(1, target_hz / 2);
+    } else if (interval == D3DPRESENT_INTERVAL_THREE) {
+        target_hz = std::max<UINT>(1, target_hz / 3);
+    } else if (interval == D3DPRESENT_INTERVAL_FOUR) {
+        target_hz = std::max<UINT>(1, target_hz / 4);
+    }
+    D3D9_MAC_PACED_FPS.store(target_hz, std::memory_order_relaxed);
+    // offscreen SpiceMacHost presents immediately; use IMMEDIATE in D3D9 so
+    // PreciseSleepTimer enforces the exact target rate independent of host monitor Hz
+    params->PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+    log_info("graphics::d3d9", "enabled MacBridge D3D9 Present frame pacer at {} Hz", target_hz);
+}
+
+void graphics_d3d9_prepare_mac_present(
+        D3DPRESENT_PARAMETERS *params,
+        D3DDISPLAYMODEEX **fs_mode) {
+    if (!hooks::mac_bridge::is_connected() || params == nullptr) {
+        return;
+    }
+    const D3DDISPLAYMODEEX *mode = fs_mode != nullptr ? *fs_mode : nullptr;
+    configure_mac_present_pacing(params, mode);
+    params->Windowed = true;
+    params->FullScreen_RefreshRateInHz = 0;
+    if (fs_mode != nullptr) {
+        *fs_mode = nullptr;
+    }
+}
 
 static void graphics_d3d9_ldj_init_sub_screen(
         IDirect3DDevice9Ex *device,
@@ -545,7 +598,11 @@ UINT STDMETHODCALLTYPE WrappedIDirect3D9::GetAdapterModeCount(UINT Adapter, D3DF
         return 1;
     }
 
-    return pReal->GetAdapterModeCount(Adapter, Format);
+    UINT count = pReal->GetAdapterModeCount(Adapter, Format);
+    if (graphics_d3d9_kfc_refresh_override_hz(Adapter) > 0 && count == 0) {
+        return 1;
+    }
+    return count;
 }
 
 HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::EnumAdapterModes(
@@ -565,6 +622,14 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::EnumAdapterModes(
     }
 
     HRESULT ret = pReal->EnumAdapterModes(Adapter, Format, Mode, pMode);
+    const UINT kfc_hz = graphics_d3d9_kfc_refresh_override_hz(Adapter);
+    if (FAILED(ret) && Mode == 0 && kfc_hz > 0 && pMode != nullptr) {
+        pMode->Width = GRAPHICS_SDVX_FORCE_720 ? 720 : 1080;
+        pMode->Height = GRAPHICS_SDVX_FORCE_720 ? 1280 : 1920;
+        pMode->RefreshRate = kfc_hz;
+        pMode->Format = Format;
+        ret = S_OK;
+    }
 
     if (SUCCEEDED(ret) && pMode) {
         /*
@@ -582,6 +647,22 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::EnumAdapterModes(
         auto width = pMode->Width;
         auto height = pMode->Height;
         auto refresh = pMode->RefreshRate;
+
+        if (kfc_hz > 0) {
+            if (Mode == 0) {
+                log_misc("graphics::d3d9", "overriding mode 0 to {}x{} @ {} Hz (for KFC)",
+                        GRAPHICS_SDVX_FORCE_720 ? 720 : 1080,
+                        GRAPHICS_SDVX_FORCE_720 ? 1280 : 1920,
+                        kfc_hz);
+                pMode->Width = GRAPHICS_SDVX_FORCE_720 ? 720 : 1080;
+                pMode->Height = GRAPHICS_SDVX_FORCE_720 ? 1280 : 1920;
+                pMode->RefreshRate = kfc_hz;
+                pMode->Format = Format;
+                modified = true;
+            } else if (pMode->RefreshRate < kfc_hz) {
+                pMode->RefreshRate = kfc_hz;
+            }
+        }
 
         if (avs::game::is_model("LDJ")) {
             if (Mode == 0 && games::iidx::TDJ_MODE) {
@@ -647,7 +728,14 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::GetAdapterDisplayMode(UINT Adapter,
         return D3D_OK;
     }
 
-    CHECK_RESULT(pReal->GetAdapterDisplayMode(Adapter, pMode));
+    HRESULT ret = pReal->GetAdapterDisplayMode(Adapter, pMode);
+    if (SUCCEEDED(ret) && pMode != nullptr) {
+        const UINT kfc_hz = graphics_d3d9_kfc_refresh_override_hz(Adapter);
+        if (kfc_hz > 0 && pMode->RefreshRate < kfc_hz) {
+            pMode->RefreshRate = kfc_hz;
+        }
+    }
+    CHECK_RESULT(ret);
 }
 
 HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::CheckDeviceType(
@@ -913,18 +1001,29 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::CreateDevice(
                 presentation_interval2s(params->PresentationInterval));
     }
 
-    // set windowed
-    if (GRAPHICS_WINDOWED) {
-        pPresentationParameters->Windowed = true;
-        pPresentationParameters->FullScreen_RefreshRateInHz = 0;
-        update_backbuffer_dimensions(pPresentationParameters);
-
-    } else if (GRAPHICS_FORCE_REFRESH > 0) {
+    // set windowed / single-adapter MacBridge present
+    if (!GRAPHICS_WINDOWED && GRAPHICS_FORCE_REFRESH > 0) {
         log_info("graphics::d3d9", "force refresh rate: {} => {} Hz (-graphics-force-refresh option)",
                 pPresentationParameters->FullScreen_RefreshRateInHz,
                 GRAPHICS_FORCE_REFRESH);
 
         pPresentationParameters->FullScreen_RefreshRateInHz = GRAPHICS_FORCE_REFRESH;
+    }
+    if (GRAPHICS_WINDOWED || hooks::mac_bridge::is_connected()) {
+        if (avs::game::is_model({"LDJ", "KFC", "M39"}) &&
+            (BehaviorFlags & D3DCREATE_ADAPTERGROUP_DEVICE)) {
+            log_misc("graphics::d3d9", "disabling adapter group device for windowed / MacBridge mode");
+
+            D3D9_BEHAVIOR_DISABLE |= D3DCREATE_ADAPTERGROUP_DEVICE;
+            BehaviorFlags &= ~D3DCREATE_ADAPTERGROUP_DEVICE;
+        }
+
+        configure_mac_present_pacing(pPresentationParameters, nullptr);
+        pPresentationParameters->Windowed = true;
+        pPresentationParameters->FullScreen_RefreshRateInHz = 0;
+        if (GRAPHICS_WINDOWED) {
+            update_backbuffer_dimensions(pPresentationParameters);
+        }
 
     } else if (pPresentationParameters->FullScreen_RefreshRateInHz == 0) {
         log_warning(
@@ -999,7 +1098,11 @@ UINT STDMETHODCALLTYPE WrappedIDirect3D9::GetAdapterModeCountEx(UINT Adapter, co
         return 1;
     }
 
-    return static_cast<IDirect3D9Ex *>(pReal)->GetAdapterModeCountEx(Adapter, pFilter);
+    UINT count = static_cast<IDirect3D9Ex *>(pReal)->GetAdapterModeCountEx(Adapter, pFilter);
+    if (graphics_d3d9_kfc_refresh_override_hz(Adapter) > 0 && count == 0) {
+        return 1;
+    }
+    return count;
 }
 
 HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::EnumAdapterModesEx(
@@ -1017,7 +1120,24 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::EnumAdapterModesEx(
         return D3D_OK;
     }
 
-    CHECK_RESULT(static_cast<IDirect3D9Ex *>(pReal)->EnumAdapterModesEx(Adapter, pFilter, Mode, pMode));
+    HRESULT ret = static_cast<IDirect3D9Ex *>(pReal)->EnumAdapterModesEx(Adapter, pFilter, Mode, pMode);
+    const UINT kfc_hz = graphics_d3d9_kfc_refresh_override_hz(Adapter);
+    if (kfc_hz > 0 && pMode != nullptr) {
+        if (Mode == 0) {
+            if (FAILED(ret)) {
+                pMode->Size = sizeof(D3DDISPLAYMODEEX);
+                pMode->Format = pFilter ? pFilter->Format : D3DFMT_X8R8G8B8;
+                pMode->ScanLineOrdering = D3DSCANLINEORDERING_PROGRESSIVE;
+                ret = S_OK;
+            }
+            pMode->Width = GRAPHICS_SDVX_FORCE_720 ? 720 : 1080;
+            pMode->Height = GRAPHICS_SDVX_FORCE_720 ? 1280 : 1920;
+            pMode->RefreshRate = kfc_hz;
+        } else if (SUCCEEDED(ret) && pMode->RefreshRate < kfc_hz) {
+            pMode->RefreshRate = kfc_hz;
+        }
+    }
+    CHECK_RESULT(ret);
 }
 
 HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::GetAdapterDisplayModeEx(
@@ -1037,7 +1157,14 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::GetAdapterDisplayModeEx(
         return D3D_OK;
     }
 
-    CHECK_RESULT(static_cast<IDirect3D9Ex *>(pReal)->GetAdapterDisplayModeEx(Adapter, pMode, pRotation));
+    HRESULT ret = static_cast<IDirect3D9Ex *>(pReal)->GetAdapterDisplayModeEx(Adapter, pMode, pRotation);
+    if (SUCCEEDED(ret) && pMode != nullptr) {
+        const UINT kfc_hz = graphics_d3d9_kfc_refresh_override_hz(Adapter);
+        if (kfc_hz > 0 && pMode->RefreshRate < kfc_hz) {
+            pMode->RefreshRate = kfc_hz;
+        }
+    }
+    CHECK_RESULT(ret);
 }
 
 HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::CreateDeviceEx(
@@ -1184,23 +1311,10 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::CreateDeviceEx(
         }
     }
 
-    // set windowed
+    // set windowed / single-adapter MacBridge present
     //
     // note from MSDN: `pFullscreenDisplayMode` must be NULL for windowed mode.
-    if (GRAPHICS_WINDOWED) {
-        if (avs::game::is_model({"LDJ", "KFC", "M39"}) &&
-            (BehaviorFlags & D3DCREATE_ADAPTERGROUP_DEVICE)) {
-            log_misc("graphics::d3d9", "disabling adapter group device in windowed mode");
-
-            D3D9_BEHAVIOR_DISABLE |= D3DCREATE_ADAPTERGROUP_DEVICE;
-            BehaviorFlags &= ~D3DCREATE_ADAPTERGROUP_DEVICE;
-        }
-
-        pPresentationParameters->Windowed = true;
-        pPresentationParameters->FullScreen_RefreshRateInHz = 0;
-        update_backbuffer_dimensions(pPresentationParameters);
-        pFullscreenDisplayMode = nullptr;
-    } else if (GRAPHICS_FORCE_REFRESH > 0) {
+    if (!GRAPHICS_WINDOWED && GRAPHICS_FORCE_REFRESH > 0) {
         log_info("graphics::d3d9", "force refresh rate: {} => {} Hz",
                 pPresentationParameters->FullScreen_RefreshRateInHz,
                 GRAPHICS_FORCE_REFRESH);
@@ -1210,6 +1324,23 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3D9::CreateDeviceEx(
         if (pFullscreenDisplayMode) {
             pFullscreenDisplayMode->RefreshRate = GRAPHICS_FORCE_REFRESH;
         }
+    }
+    if (GRAPHICS_WINDOWED || hooks::mac_bridge::is_connected()) {
+        if (avs::game::is_model({"LDJ", "KFC", "M39"}) &&
+            (BehaviorFlags & D3DCREATE_ADAPTERGROUP_DEVICE)) {
+            log_misc("graphics::d3d9", "disabling adapter group device for windowed / MacBridge mode");
+
+            D3D9_BEHAVIOR_DISABLE |= D3DCREATE_ADAPTERGROUP_DEVICE;
+            BehaviorFlags &= ~D3DCREATE_ADAPTERGROUP_DEVICE;
+        }
+
+        configure_mac_present_pacing(pPresentationParameters, pFullscreenDisplayMode);
+        pPresentationParameters->Windowed = true;
+        pPresentationParameters->FullScreen_RefreshRateInHz = 0;
+        if (GRAPHICS_WINDOWED) {
+            update_backbuffer_dimensions(pPresentationParameters);
+        }
+        pFullscreenDisplayMode = nullptr;
     }
 
     if (!GRAPHICS_WINDOWED && !gfdm_two_head_exclusive()
@@ -1405,17 +1536,21 @@ static void graphics_d3d9_ldj_init_sub_screen(
     }
     */
 
-    if (GRAPHICS_WINDOWED) {
-        present_params->Windowed = true;
-        present_params->FullScreen_RefreshRateInHz = 0;
+    if (GRAPHICS_WINDOWED || hooks::mac_bridge::is_connected()) {
+        D3DPRESENT_PARAMETERS sub_params = *present_params;
+        sub_params.Windowed = true;
+        sub_params.FullScreen_RefreshRateInHz = 0;
+        if (hooks::mac_bridge::is_connected()) {
+            sub_params.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
+        }
 
         // calling `WrappedIDirect3DDevice9::CreateAdditionalSwapChain` triggers special handling for
         // LDJ calling `GetSwapChain`
-        hr = device->CreateAdditionalSwapChain(present_params, &SUB_SWAP_CHAIN);
+        hr = device->CreateAdditionalSwapChain(&sub_params, &SUB_SWAP_CHAIN);
         if (FAILED(hr)) {
             log_warning("graphics::d3d9", "failed to create additional swap chain, hr={}", FMT_HRESULT(hr));
         } else {
-            log_info("graphics::d3d9", "created additional swap chain for windowed mode");
+            log_info("graphics::d3d9", "created additional swap chain for windowed / MacBridge mode");
         }
     } else {
 
@@ -1460,6 +1595,75 @@ void graphics_d3d9_notify_subscreen_present() {
     if (SUBSCREEN_FORCE_REDRAW && !SUBSCREEN_FORCE_REDRAW_IN_PROGRESS) {
         SUBSCREEN_PRESENTED_SINCE_LAST_MAIN.store(true, std::memory_order_relaxed);
     }
+}
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
+static void mac_pace_sleep_until(std::chrono::steady_clock::time_point target) {
+    static HANDLE high_res_timer = CreateWaitableTimerExW(
+        nullptr,
+        nullptr,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS);
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= target) {
+        return;
+    }
+    const int64_t remaining_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(target - now).count();
+    constexpr int64_t kSpinWindowNs = 450'000;
+    if (high_res_timer != nullptr && remaining_ns > kSpinWindowNs + 200'000) {
+        LARGE_INTEGER due;
+        due.QuadPart = -((remaining_ns - kSpinWindowNs) / 100);
+        if (due.QuadPart < 0
+                && SetWaitableTimerEx(high_res_timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
+            WaitForSingleObject(high_res_timer, INFINITE);
+        }
+    } else if (remaining_ns > 1'500'000) {
+        Sleep(static_cast<DWORD>((remaining_ns - kSpinWindowNs) / 1'000'000));
+    }
+    while (std::chrono::steady_clock::now() < target) {
+        YieldProcessor();
+    }
+}
+
+void graphics_d3d9_pace_present() {
+    const UINT fps = D3D9_MAC_PACED_FPS.load(std::memory_order_relaxed);
+    if (fps == 0 || !hooks::mac_bridge::is_connected()) {
+        return;
+    }
+
+    static std::mutex pacing_mutex;
+    static std::chrono::steady_clock::time_point next_present {};
+
+    const auto period = std::chrono::nanoseconds(
+            1'000'000'000ULL / static_cast<uint64_t>(fps));
+    std::lock_guard<std::mutex> lock(pacing_mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (next_present.time_since_epoch().count() == 0 || now > next_present + period * 2) {
+        next_present = now + period;
+        return;
+    }
+    if (now < next_present) {
+        mac_pace_sleep_until(next_present);
+    }
+    next_present = std::max(next_present + period, now + period / 2);
+}
+
+UINT graphics_d3d9_kfc_refresh_override_hz(UINT adapter_or_swapchain) {
+    if (adapter_or_swapchain != 0 || !avs::game::is_model("KFC")) {
+        return 0;
+    }
+    if (GRAPHICS_FORCE_REFRESH >= 120) {
+        return GRAPHICS_FORCE_REFRESH;
+    }
+    if (GRAPHICS_FORCE_REFRESH == 0 && games::sdvx::is_valkyrie_model()) {
+        return 120;
+    }
+    return 0;
 }
 
 static void graphics_d3d9_ldj_on_present(IDirect3DDevice9 *wrapped_device) {
@@ -1513,6 +1717,9 @@ void graphics_d3d9_on_present(
     // single point guaranteed to be after the game's last `EndScene` and before the real `Present`,
     // so the back buffer is fully drawn and the expensive StretchRect work happens exactly once per
     // frame. it must run before the overlay is rendered so the overlay isn't scaled with the image.
+    // flush any pending macOS viewport pointer / touch events before overlay update
+    hooks::mac_bridge::poll_pointer_events(hFocusWindow);
+
     if (cfg::SCREENRESIZE->enable_screen_resize || GRAPHICS_FS_ORIENTATION_SWAP) {
         SurfaceHook(device);
     }

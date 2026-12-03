@@ -16,6 +16,15 @@ namespace nativetouch::inject {
     constexpr UINT CONTACT_TIMER_INTERVAL_MS = 16;
 
     static int mouse_contact_timer_token;
+    static HWND synthetic_cursor_window = nullptr;
+    static POINT synthetic_cursor_pos {};
+    static bool synthetic_cursor_active = false;
+
+    void set_synthetic_cursor_override(HWND window, POINT screen_position, bool enabled) {
+        synthetic_cursor_window = enabled ? window : nullptr;
+        synthetic_cursor_pos = screen_position;
+        synthetic_cursor_active = enabled;
+    }
 
     struct PrimaryMouseButton {
         UINT down_message;
@@ -32,12 +41,11 @@ namespace nativetouch::inject {
         return { WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, MK_LBUTTON };
     }
 
-    // use the current physical cursor but reject points outside the subscreen
+    // use the current physical cursor (or MacBridge override) and reject points outside target
     static bool get_mouse_injection_position(HWND window, POINT *position) {
-
-        // queued WM_MOUSEMOVE coordinates can lag behind the cursor; injecting them makes
-        // Windows move its primary pointer back to stale positions during a drag.
-        if (!GetCursorPos(position)) {
+        if (synthetic_cursor_active && synthetic_cursor_window == window) {
+            *position = synthetic_cursor_pos;
+        } else if (!GetCursorPos(position)) {
             return false;
         }
 

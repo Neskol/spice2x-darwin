@@ -2,6 +2,7 @@
 
 #include "avs/game.h"
 #include "hooks/graphics/graphics.h"
+#include "hooks/mac_bridge.h"
 #include "overlay/overlay.h"
 #include "settings.h"
 #include "touch/touch.h"
@@ -88,6 +89,11 @@ namespace nativetouch::transform {
         if (GRAPHICS_WINDOWED) {
             position->x -= SPICETOUCH_TOUCH_X;
             position->y -= SPICETOUCH_TOUCH_Y;
+        } else if (hooks::mac_bridge::is_connected()) {
+            HWND target = SDVX_MAIN_WINDOW ? SDVX_MAIN_WINDOW : overlay::OVERLAY->get_window();
+            if (target != nullptr && IsWindow(target)) {
+                ScreenToClient(target, position);
+            }
         }
 
         // ask the overlay to do the game-specific translation

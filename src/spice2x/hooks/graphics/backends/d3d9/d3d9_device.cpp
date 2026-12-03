@@ -260,7 +260,14 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3DDevice9::GetDisplayMode(
         CHECK_RESULT(pReal->GetDisplayMode(GFDM_NATIVE_SMALL_SWAPCHAIN, pMode));
     }
 
-    CHECK_RESULT(pReal->GetDisplayMode(iSwapChain, pMode));
+    HRESULT ret = pReal->GetDisplayMode(iSwapChain, pMode);
+    if (SUCCEEDED(ret) && pMode != nullptr) {
+        const UINT kfc_hz = graphics_d3d9_kfc_refresh_override_hz(iSwapChain);
+        if (kfc_hz > 0 && pMode->RefreshRate < kfc_hz) {
+            pMode->RefreshRate = kfc_hz;
+        }
+    }
+    CHECK_RESULT(ret);
 }
 
 HRESULT STDMETHODCALLTYPE WrappedIDirect3DDevice9::GetCreationParameters(
@@ -626,12 +633,14 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3DDevice9::Reset(
     log_misc("graphics::d3d9", "WrappedIDirect3DDevice9::Reset");
 
     if (pPresentationParameters) {
+        if (!GRAPHICS_WINDOWED && GRAPHICS_FORCE_REFRESH > 0) {
+            pPresentationParameters->FullScreen_RefreshRateInHz = GRAPHICS_FORCE_REFRESH;
+        }
         if (GRAPHICS_WINDOWED) {
             pPresentationParameters->Windowed = true;
             pPresentationParameters->FullScreen_RefreshRateInHz = 0;
-        } else if (GRAPHICS_FORCE_REFRESH > 0) {
-            pPresentationParameters->FullScreen_RefreshRateInHz = GRAPHICS_FORCE_REFRESH;
         }
+        graphics_d3d9_prepare_mac_present(pPresentationParameters, nullptr);
     }
 
     sdk::d3d9::invalidate(pReal);
@@ -680,6 +689,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3DDevice9::Present(
 
     const HRESULT result = pReal->Present(pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion);
     sdk::d3d9::present_complete(pReal, result);
+    graphics_d3d9_pace_present();
     CHECK_RESULT(result);
 }
 
@@ -2098,6 +2108,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3DDevice9::PresentEx(
         const HRESULT result = static_cast<IDirect3DDevice9Ex *>(pReal)->PresentEx(
             pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags);
         sdk::d3d9::present_complete(pReal, result);
+        graphics_d3d9_pace_present();
         CHECK_RESULT(result);
 }
 
@@ -2248,14 +2259,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3DDevice9::ResetEx(
         release_gfdm_hidden_side_swapchains();
     }
 
-    if (GRAPHICS_WINDOWED) {
-        if (pPresentationParameters) {
-            pPresentationParameters->Windowed = true;
-            pPresentationParameters->FullScreen_RefreshRateInHz = 0;
-        }
-
-        pFullscreenDisplayMode = nullptr;
-    } else if (GRAPHICS_FORCE_REFRESH > 0) {
+    if (!GRAPHICS_WINDOWED && GRAPHICS_FORCE_REFRESH > 0) {
         if (pPresentationParameters) {
             pPresentationParameters->FullScreen_RefreshRateInHz = GRAPHICS_FORCE_REFRESH;
         }
@@ -2263,6 +2267,15 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3DDevice9::ResetEx(
             pFullscreenDisplayMode->RefreshRate = GRAPHICS_FORCE_REFRESH;
         }
     }
+    if (GRAPHICS_WINDOWED) {
+        if (pPresentationParameters) {
+            pPresentationParameters->Windowed = true;
+            pPresentationParameters->FullScreen_RefreshRateInHz = 0;
+        }
+
+        pFullscreenDisplayMode = nullptr;
+    }
+    graphics_d3d9_prepare_mac_present(pPresentationParameters, &pFullscreenDisplayMode);
 
     GfdmTwoHeadDeviceState gfdm_parameters(
             pPresentationParameters,
@@ -2411,6 +2424,13 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3DDevice9::GetDisplayModeEx(
                 pRotation));
     }
 
-    CHECK_RESULT(static_cast<IDirect3DDevice9Ex *>(pReal)->GetDisplayModeEx(
-            iSwapChain, pMode, pRotation));
+    HRESULT ret = static_cast<IDirect3DDevice9Ex *>(pReal)->GetDisplayModeEx(
+            iSwapChain, pMode, pRotation);
+    if (SUCCEEDED(ret) && pMode != nullptr) {
+        const UINT kfc_hz = graphics_d3d9_kfc_refresh_override_hz(iSwapChain);
+        if (kfc_hz > 0 && pMode->RefreshRate < kfc_hz) {
+            pMode->RefreshRate = kfc_hz;
+        }
+    }
+    CHECK_RESULT(ret);
 }

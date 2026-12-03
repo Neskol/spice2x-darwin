@@ -592,6 +592,7 @@ set(SOURCE_FILES ${SOURCE_FILES}
         hooks/audio/backends/wasapi/low_latency_client.cpp
         hooks/audio/backends/wasapi/util.cpp
         hooks/audio/implementations/asio.cpp
+        hooks/audio/implementations/coreaudio_bridge.cpp
         hooks/audio/implementations/wave_out.cpp
         hooks/avshook.cpp
         hooks/cfgmgr32hook.cpp
@@ -609,6 +610,7 @@ set(SOURCE_FILES ${SOURCE_FILES}
         hooks/graphics/backends/d3d9/d3d9_device.cpp
         hooks/graphics/backends/d3d9/d3d9_gfdm.cpp
         hooks/graphics/backends/d3d9/d3d9_live2d.cpp
+        hooks/mac_bridge.cpp
         hooks/graphics/backends/d3d9/d3d9_fake_swapchain.cpp
         hooks/graphics/backends/d3d9/d3d9_swapchain.cpp
         hooks/graphics/backends/d3d9/d3d9_texture.cpp

@@ -3,6 +3,7 @@
 #include "windows.h"
 
 #include "cfg/configurator.h"
+#include "hooks/mac_bridge.h"
 #include "launcher/shutdown.h"
 #include "touch/touch.h"
 #include "util/logging.h"
@@ -10,6 +11,9 @@
 namespace superexit {
 
     bool has_focus() {
+        if (hooks::mac_bridge::is_connected() && !cfg::CONFIGURATOR_STANDALONE) {
+            return hooks::mac_bridge::is_host_focused();
+        }
         HWND fg_wnd = GetForegroundWindow();
         if (fg_wnd == NULL) {
             return false;

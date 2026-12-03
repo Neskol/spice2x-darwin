@@ -77,6 +77,7 @@ namespace rawinput {
     enum class HIDDriver {
         Default,
         PacDrive,
+        MacBridge,
     };
 
     struct HIDTouchPoint {
@@ -109,11 +110,24 @@ namespace rawinput {
         std::vector<USAGE> usages;
     };
 
+    struct MacBridgeLightChannel {
+        uint8_t report_id;
+        uint8_t bit_size;
+        uint16_t byte_offset;
+        uint8_t bit_offset;
+        int32_t logical_min;
+        int32_t logical_max;
+    };
+
     struct DeviceHIDInfo {
         HANDLE handle;
         _HIDP_CAPS caps;
         HIDD_ATTRIBUTES attributes;
         HIDDriver driver = HIDDriver::Default;
+        uint32_t mac_bridge_index = 0;
+        uint8_t mac_bridge_report_id = 0;
+        std::vector<MacBridgeLightChannel> mac_bridge_button_channels;
+        std::vector<MacBridgeLightChannel> mac_bridge_value_channels;
         HIDTouchScreenData touch {};
 
         std::string usage_name;

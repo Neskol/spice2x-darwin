@@ -35,6 +35,7 @@ namespace nativetouch {
 
     static decltype(GetSystemMetrics) *GetSystemMetrics_orig = nullptr;
     static decltype(GetTouchInputInfo) *GetTouchInputInfo_orig = nullptr;
+    static decltype(CloseTouchInputHandle) *CloseTouchInputHandle_orig = nullptr;
     static std::atomic<TouchInputFilter> touch_input_filter { nullptr };
     static bool native_touch_hooked = false;
     static bool native_display_initialized = false;
@@ -61,7 +62,14 @@ namespace nativetouch {
                 NID_MULTI_INPUT | NID_READY;
         }
 
-        return GetSystemMetrics_orig(index);
+        return GetSystemMetrics_orig ? GetSystemMetrics_orig(index) : 0;
+    }
+
+    static BOOL WINAPI CloseTouchInputHandleHook(HTOUCHINPUT hTouchInput) {
+        if (inject::is_software_touch_handle(hTouchInput)) {
+            return TRUE;
+        }
+        return CloseTouchInputHandle_orig ? CloseTouchInputHandle_orig(hTouchInput) : FALSE;
     }
 
     static void update_native_display_mode() {
@@ -143,11 +151,31 @@ namespace nativetouch {
             native_display_initialized = true;
         }
 
-        // call the original first
-        const auto result = GetTouchInputInfo_orig(hTouchInput, cInputs, pInputs, cbSize);
+        // serve software-synthesized WM_TOUCH payloads when OS InjectTouchInput is unavailable
+        const auto is_software_handle = inject::is_software_touch_handle(hTouchInput);
+        BOOL result = FALSE;
+        if (is_software_handle) {
+            result = inject::fill_software_touch_input(hTouchInput, cInputs, pInputs, cbSize);
+            if (result) {
+                static bool first_software_touch_logged = false;
+                if (!first_software_touch_logged) {
+                    first_software_touch_logged = true;
+                    log_info(
+                        "touch::native",
+                        "served first software WM_TOUCH via GetTouchInputInfo: ({}, {}) flags=0x{:x}",
+                        pInputs[0].x / 100,
+                        pInputs[0].y / 100,
+                        pInputs[0].dwFlags);
+                }
+            }
+        } else {
+            result = GetTouchInputInfo_orig ?
+                GetTouchInputInfo_orig(hTouchInput, cInputs, pInputs, cbSize) : FALSE;
+        }
         if (result == 0) {
             return result;
         }
+        const size_t active_count = is_software_handle ? 1 : cInputs;
 
         bool flip_hardware_touch = false;
         if (avs::game::is_model("KFC")) {
@@ -161,7 +189,7 @@ namespace nativetouch {
             }
         }
 
-        for (size_t i = 0; i < cInputs; i++) {
+        for (size_t i = 0; i < active_count; i++) {
             PTOUCHINPUT point = &pInputs[i];
 
             const auto synthetic = inject::transform_touch_input(point);
@@ -255,14 +283,26 @@ namespace nativetouch {
         }
 
         // GetSystemMetrics
-        if (settings::EMULATE_DIGITIZER) {
+        if (settings::EMULATE_DIGITIZER || inject::is_software_injection()) {
             GetSystemMetrics_orig = detour::iat_try(
                 "GetSystemMetrics", GetSystemMetricsHook, module);
             if (GetSystemMetrics_orig == nullptr) {
-                log_warning("touch::native", "failed to hook GetSystemMetrics");
-                return false;
+                if (settings::EMULATE_DIGITIZER) {
+                    log_warning("touch::native", "failed to hook GetSystemMetrics");
+                    return false;
+                }
+            } else {
+                log_misc("touch::native", "GetSystemMetrics hooked");
             }
-            log_misc("touch::native", "GetSystemMetrics hooked");
+        }
+
+        // CloseTouchInputHandle
+        if (inject::is_software_injection()) {
+            CloseTouchInputHandle_orig = detour::iat_try(
+                "CloseTouchInputHandle", CloseTouchInputHandleHook, module);
+            if (CloseTouchInputHandle_orig != nullptr) {
+                log_misc("touch::native", "CloseTouchInputHandle hooked");
+            }
         }
 
         // GetTouchInputInfo

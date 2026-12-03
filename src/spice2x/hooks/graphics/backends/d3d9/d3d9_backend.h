@@ -19,6 +19,11 @@ void graphics_d3d9_on_present(
     WrappedIDirect3DDevice9 *wrapped_device);
 
 void graphics_d3d9_notify_subscreen_present();
+void graphics_d3d9_pace_present();
+void graphics_d3d9_prepare_mac_present(
+    D3DPRESENT_PARAMETERS *params,
+    D3DDISPLAYMODEEX **fs_mode);
+UINT graphics_d3d9_kfc_refresh_override_hz(UINT adapter_or_swapchain);
 
 IDirect3DSurface9 *graphics_d3d9_ldj_get_sub_screen();
 

@@ -1,10 +1,12 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <thread>
 #include <condition_variable>
 #include <list>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include <windows.h>
@@ -74,6 +76,7 @@ namespace rawinput {
         // lock and are dereferenced later by pollers, so a concurrent scan must not
         // relocate existing devices
         std::list<Device> devices;
+        std::unordered_map<std::string, Device *> device_by_name;
         std::recursive_mutex devices_mutex;
 
         // separate lookup isolated from devices_mutex for the latency-sensitive WM_INPUT path
@@ -110,10 +113,14 @@ namespace rawinput {
         std::mutex output_thread_m;
         bool output_thread_ready = false;
         bool output_thread_running = false;
+        std::atomic<bool> output_dirty { false };
         std::condition_variable output_thread_cv;
         std::vector<DeviceCallback> callback_add;
         std::vector<DeviceCallback> callback_change;
         std::vector<MidiCallback> callback_midi;
+
+        Device &append_device_locked(const Device &device);
+        void pop_back_device_locked();
 
         void input_hwnd_create();
         void input_hwnd_destroy();
@@ -124,6 +131,7 @@ namespace rawinput {
         void devices_scan_piuio();
         void devices_scan_smxstage();
         void devices_scan_smxdedicab();
+        void devices_scan_mac_hid_lights();
         void devices_destruct();
         void devices_destruct(Device *device, bool log = true);
         void flush_start();
@@ -169,9 +177,13 @@ namespace rawinput {
 
         static void device_write_output(Device *device, bool only_updated = true);
         void devices_flush_output(bool optimized = true);
+        inline void mark_output_dirty() {
+            this->output_dirty.store(true, std::memory_order_release);
+        }
 
         void __stdcall devices_print();
         Device *devices_get(const std::string &name, bool updated = false);
+        Device *devices_get_light(const std::string &name);
         bool keyboard_combo_pressed(uint16_t first, uint16_t second);
 
         inline std::list<Device> &devices_get() {

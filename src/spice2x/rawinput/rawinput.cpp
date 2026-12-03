@@ -5,6 +5,7 @@
 #include <cstdarg>
 #include <iterator>
 #include <map>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -20,6 +21,7 @@
 #include "piuio.h"
 #include "touch.h"
 #include "acio/mdxf/mdxf_poll.h"
+#include "hooks/mac_bridge.h"
 
 extern "C" {
 #include "external/usbhidusage/usb-hid-usage.h"
@@ -46,6 +48,28 @@ namespace rawinput {
     // the price we pay for making spice overlay consume from raw input
     // making focus detection a nightmare
     bool OS_WINDOW_ACTIVE = false;
+}
+
+rawinput::Device &rawinput::RawInputManager::append_device_locked(const Device &device) {
+    auto &added = this->devices.emplace_back(device);
+    if (!added.name.empty()) {
+        this->device_by_name.emplace(added.name, &added);
+    }
+    return added;
+}
+
+void rawinput::RawInputManager::pop_back_device_locked() {
+    if (this->devices.empty()) {
+        return;
+    }
+    const auto &last = this->devices.back();
+    if (!last.name.empty()) {
+        auto it = this->device_by_name.find(last.name);
+        if (it != this->device_by_name.end() && it->second == &last) {
+            this->device_by_name.erase(it);
+        }
+    }
+    this->devices.pop_back();
 }
 
 // serialize replacement with input and output users, matching teardown lock order
@@ -146,8 +170,8 @@ void rawinput::RawInputManager::input_hwnd_create() {
     // create input thread
     this->input_thread = new std::thread([this]() {
 
-        // increase priority
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        // raise priority slightly without starving render/DXVK threads under Wine
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
         // create window
         this->input_hwnd = CreateWindowExA(
@@ -221,6 +245,7 @@ void rawinput::RawInputManager::devices_reload() {
     }
 
     this->devices_scan_xinput();
+    this->devices_scan_mac_hid_lights();
 
     // check for LIT Board
     sextet_register("COM54", "LIT Board", false);
@@ -878,7 +903,7 @@ void rawinput::RawInputManager::devices_scan_rawinput(RAWINPUTDEVICELIST *device
     // add device to list
     new_device.mutex = new std::mutex();
     new_device.mutex_out = new std::mutex();
-    auto &added_device = this->devices.emplace_back(new_device);
+    auto &added_device = this->append_device_locked(new_device);
     this->rawinput_handles.add(&added_device);
     if (log) {
         log_info("rawinput", "added device: {} / {}", added_device.desc, added_device.name);
@@ -906,7 +931,7 @@ void rawinput::RawInputManager::devices_scan_piuio() {
     new_piuio_device->mutex_out = new std::mutex();
 
     // try to initialize
-    auto &device = this->devices.emplace_back(*new_piuio_device);
+    auto &device = this->append_device_locked(*new_piuio_device);
     auto piuioDev = new PIUIO(&device);
     if (piuioDev->Init()) {
 
@@ -920,7 +945,7 @@ void rawinput::RawInputManager::devices_scan_piuio() {
     } else {
 
         // remove device since connection failed
-        this->devices.pop_back();
+        this->pop_back_device_locked();
     }
 }
 
@@ -938,7 +963,7 @@ void rawinput::RawInputManager::devices_scan_smxstage() {
     new_smxstage_device->mutex = new std::mutex();
     new_smxstage_device->mutex_out = new std::mutex();
 
-    auto &device = this->devices.emplace_back(*new_smxstage_device);
+    auto &device = this->append_device_locked(*new_smxstage_device);
     auto smxstageInfo = new SmxStageDevice();
     if (smxstageInfo->Initialize()) {
         device.smxstageInfo = smxstageInfo;
@@ -949,7 +974,7 @@ void rawinput::RawInputManager::devices_scan_smxstage() {
         }
     } else {
         // remove device since connection failed
-        this->devices.pop_back();
+        this->pop_back_device_locked();
     }
 }
 
@@ -967,7 +992,7 @@ void rawinput::RawInputManager::devices_scan_smxdedicab() {
     new_smxdedicab_device->mutex = new std::mutex();
     new_smxdedicab_device->mutex_out = new std::mutex();
 
-    auto &device = this->devices.emplace_back(*new_smxdedicab_device);
+    auto &device = this->append_device_locked(*new_smxdedicab_device);
     auto smxdedicabInfo = new SmxDedicabDevice();
     if (smxdedicabInfo->Initialize()) {
         device.smxdedicabInfo = smxdedicabInfo;
@@ -978,7 +1003,112 @@ void rawinput::RawInputManager::devices_scan_smxdedicab() {
         }
     } else {
         // remove device since connection failed
-        this->devices.pop_back();
+        this->pop_back_device_locked();
+    }
+}
+
+void rawinput::RawInputManager::devices_scan_mac_hid_lights() {
+    const uint32_t count = hooks::mac_bridge::hid_light_count();
+    if (count == 0) {
+        return;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(this->devices_mutex);
+    for (uint32_t i = 0; i < count; i++) {
+        hooks::mac_bridge::HidLightDescriptor desc {};
+        if (!hooks::mac_bridge::get_hid_light_descriptor(i, &desc) || desc.value_count == 0) {
+            continue;
+        }
+
+        bool exists = false;
+        for (const auto &prev : this->devices) {
+            if (prev.type != DESTROYED && prev.name == desc.device_id) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) {
+            continue;
+        }
+
+        Device new_device {};
+        new_device.id = this->devices.size() + 1;
+        new_device.type = HID;
+        new_device.handle = INVALID_HANDLE_VALUE;
+        new_device.name = desc.device_id;
+        new_device.desc = desc.product_name;
+        new_device.output_enabled = true;
+
+        auto *hid = new DeviceHIDInfo();
+        hid->handle = INVALID_HANDLE_VALUE;
+        hid->driver = HIDDriver::MacBridge;
+        hid->mac_bridge_index = desc.index;
+        hid->mac_bridge_report_id = static_cast<uint8_t>(desc.report_id);
+        hid->attributes.Size = sizeof(HIDD_ATTRIBUTES);
+        hid->attributes.VendorID = desc.vendor_id;
+        hid->attributes.ProductID = desc.product_id;
+        hid->attributes.VersionNumber = 1;
+        hid->caps.UsagePage = desc.usage_page;
+        hid->caps.Usage = desc.usage;
+        hid->caps.OutputReportByteLength = static_cast<USHORT>(desc.output_report_len);
+        hid->usage_name = fmt::format("Vendor 0x{:04X}:0x{:04X}", desc.usage_page, desc.usage);
+        hid->output_report.resize(desc.output_report_len, 0);
+
+        std::vector<uint32_t> button_indices;
+        for (uint32_t ch = 0; ch < desc.value_count; ch++) {
+            const auto &c = desc.channels[ch];
+            std::string ch_name = c.name[0] ? std::string(c.name) : fmt::format("LED {:02}", ch + 1);
+            MacBridgeLightChannel mch {
+                c.report_id,
+                c.bit_size,
+                c.byte_offset,
+                c.bit_offset,
+                c.logical_min,
+                c.logical_max
+            };
+
+            if (c.bit_size == 1) {
+                hid->mac_bridge_button_channels.push_back(mch);
+                hid->button_output_caps_names.push_back(std::move(ch_name));
+                button_indices.push_back(ch);
+            } else {
+                HIDP_VALUE_CAPS cap {};
+                cap.ReportID = c.report_id;
+                cap.UsagePage = desc.usage_page;
+                cap.BitSize = c.bit_size > 0 ? c.bit_size : 8;
+                cap.ReportCount = 1;
+                cap.LogicalMin = c.logical_max > c.logical_min ? c.logical_min : desc.logical_min;
+                cap.LogicalMax = c.logical_max > c.logical_min ? c.logical_max : desc.logical_max;
+                cap.NotRange.Usage = static_cast<USAGE>(ch + 1);
+                hid->value_output_caps_list.push_back(cap);
+                hid->value_output_caps_names.push_back(std::move(ch_name));
+                hid->value_output_states.push_back(0.f);
+                hid->mac_bridge_value_channels.push_back(mch);
+            }
+        }
+
+        if (!button_indices.empty()) {
+            HIDP_BUTTON_CAPS bcap {};
+            bcap.ReportID = static_cast<UCHAR>(desc.report_id);
+            bcap.UsagePage = desc.usage_page;
+            bcap.IsRange = TRUE;
+            bcap.Range.UsageMin = 1;
+            bcap.Range.UsageMax = static_cast<USAGE>(button_indices.size());
+            hid->button_output_caps_list.push_back(bcap);
+            hid->button_output_states.emplace_back(button_indices.size(), false);
+        }
+        hid->caps.NumberOutputButtonCaps = static_cast<USHORT>(hid->button_output_caps_list.size());
+        hid->caps.NumberOutputValueCaps = static_cast<USHORT>(hid->value_output_caps_list.size());
+
+        new_device.hidInfo = hid;
+        new_device.mutex = new std::mutex();
+        new_device.mutex_out = new std::mutex();
+        auto &added = this->append_device_locked(new_device);
+        log_info("rawinput", "added MacBridge HID light device: {} ({} outputs)", added.desc, desc.value_count);
+
+        for (auto &cb : this->callback_add) {
+            cb.f(cb.data, &added);
+        }
     }
 }
 
@@ -1047,7 +1177,7 @@ void rawinput::RawInputManager::devices_scan_xinput() {
             new_xinput_device.id = this->devices.size() + 1;
             new_xinput_device.mutex = new std::mutex();
             new_xinput_device.mutex_out = new std::mutex();
-            auto &device = this->devices.emplace_back(new_xinput_device);
+            auto &device = this->append_device_locked(new_xinput_device);
 
             // notify add
             for (auto &cb : this->callback_add) {
@@ -1305,11 +1435,11 @@ void rawinput::RawInputManager::sextet_register(const std::string &port_name, co
     if (device.sextetInfo->connect()) {
 
         // successful connection
-        this->devices.emplace_back(device);
+        auto &added = this->append_device_locked(device);
 
         // notify add
         for (auto &cb : this->callback_add) {
-            cb.f(cb.data, &this->devices.back());
+            cb.f(cb.data, &added);
         }
     } else if (warn) {
         log_warning("rawinput", "unable to connect to {} on {}", alias, port_name);
@@ -1485,7 +1615,8 @@ void rawinput::RawInputManager::devices_destruct() {
                 delete device.mutex_out;
             }
 
-            // empty array
+            // empty array and name index
+            this->device_by_name.clear();
             this->devices.clear();
         }
     }
@@ -1595,34 +1726,47 @@ LRESULT CALLBACK rawinput::RawInputManager::input_wnd_proc(
             // get reference
             auto ref = reinterpret_cast<RawInputManager *>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
 
-            // get raw input data
-            UINT data_size = 0;
-            if (GetRawInputData(
+            // get raw input data in a single call when it fits the thread-local buffer
+            thread_local std::vector<RAWINPUT> data_buffer(16);
+            UINT data_size = static_cast<UINT>(data_buffer.size() * sizeof(RAWINPUT));
+            UINT read_size = GetRawInputData(
                     (HRAWINPUT) lParam,
                     RID_INPUT,
-                    nullptr,
+                    data_buffer.data(),
                     &data_size,
-                    sizeof(RAWINPUTHEADER)) == (UINT) -1) {
-                break;
+                    sizeof(RAWINPUTHEADER));
+            if (read_size == (UINT) -1) {
+                if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+                    break;
+                }
+                UINT required_size = 0;
+                if (GetRawInputData(
+                        (HRAWINPUT) lParam,
+                        RID_INPUT,
+                        nullptr,
+                        &required_size,
+                        sizeof(RAWINPUTHEADER)) == (UINT) -1 || !required_size) {
+                    break;
+                }
+                const size_t data_count =
+                    (required_size + sizeof(RAWINPUT) - 1) / sizeof(RAWINPUT);
+                if (data_buffer.size() < data_count) {
+                    data_buffer.resize(data_count);
+                }
+                data_size = required_size;
+                if (GetRawInputData(
+                        (HRAWINPUT) lParam,
+                        RID_INPUT,
+                        data_buffer.data(),
+                        &data_size,
+                        sizeof(RAWINPUTHEADER)) != data_size) {
+                    break;
+                }
             }
             if (!data_size) {
                 break;
             }
-            thread_local std::vector<RAWINPUT> data_buffer;
-            const size_t data_count =
-                (data_size + sizeof(RAWINPUT) - 1) / sizeof(RAWINPUT);
-            if (data_buffer.size() < data_count) {
-                data_buffer.resize(data_count);
-            }
             auto data = data_buffer.data();
-            if (GetRawInputData(
-                    (HRAWINPUT) lParam,
-                    RID_INPUT,
-                    data,
-                    &data_size,
-                    sizeof(RAWINPUTHEADER)) != data_size) {
-                break;
-            }
 
             // find device
             HANDLE device_handle = data->header.hDevice;
@@ -2040,12 +2184,62 @@ void rawinput::RawInputManager::device_write_output(Device *device, bool only_up
             auto hid = device->hidInfo;
 
             // check handle
-            if (hid->handle == INVALID_HANDLE_VALUE) {
+            if (hid->driver != HIDDriver::MacBridge && hid->handle == INVALID_HANDLE_VALUE) {
                 break;
             }
 
             // check driver
             switch (hid->driver) {
+                case HIDDriver::MacBridge: {
+                    auto &report_data = hid->output_report;
+                    std::fill(report_data.begin(), report_data.end(), 0);
+                    if (hid->mac_bridge_report_id != 0 && !report_data.empty()) {
+                        report_data[0] = static_cast<CHAR>(hid->mac_bridge_report_id);
+                    }
+
+                    size_t btn_idx = 0;
+                    for (const auto &state_list : hid->button_output_states) {
+                        for (bool on : state_list) {
+                            if (btn_idx < hid->mac_bridge_button_channels.size()) {
+                                const auto &ch = hid->mac_bridge_button_channels[btn_idx];
+                                if (on && ch.byte_offset < report_data.size() && ch.bit_offset < 8) {
+                                    auto byte_val = static_cast<uint8_t>(report_data[ch.byte_offset]);
+                                    byte_val |= static_cast<uint8_t>(1u << ch.bit_offset);
+                                    report_data[ch.byte_offset] = static_cast<CHAR>(byte_val);
+                                }
+                            }
+                            btn_idx++;
+                        }
+                    }
+
+                    const size_t val_count = std::min(hid->value_output_states.size(), hid->mac_bridge_value_channels.size());
+                    for (size_t i = 0; i < val_count; i++) {
+                        const auto &ch = hid->mac_bridge_value_channels[i];
+                        if (ch.byte_offset >= report_data.size()) {
+                            continue;
+                        }
+                        const auto adjusted = std::clamp(
+                            hid->value_output_states[i] * static_cast<float>(HID_LIGHT_BRIGHTNESS) / 100.f,
+                            0.f,
+                            1.f
+                        );
+                        const int32_t lmin = ch.logical_max > ch.logical_min ? ch.logical_min : 0;
+                        const int32_t lmax = ch.logical_max > ch.logical_min ? ch.logical_max : 255;
+                        const auto scaled = std::clamp<int32_t>(
+                            static_cast<int32_t>(lroundf(static_cast<float>(lmin) + adjusted * static_cast<float>(lmax - lmin))),
+                            0,
+                            255
+                        );
+                        report_data[ch.byte_offset] = static_cast<CHAR>(static_cast<uint8_t>(scaled));
+                    }
+
+                    hooks::mac_bridge::write_hid_light_report(
+                        hid->mac_bridge_index,
+                        reinterpret_cast<const uint8_t *>(report_data.data()),
+                        static_cast<uint32_t>(report_data.size())
+                    );
+                    break;
+                }
                 case HIDDriver::Default: {
 
                     auto &report_data = hid->output_report;
@@ -2257,6 +2451,9 @@ void rawinput::RawInputManager::devices_flush_output(bool optimized) {
 
     // optimized routine
     if (optimized) {
+        if (!this->output_dirty.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
 
         // notify thread
         output_thread_ready = true;
@@ -2265,6 +2462,7 @@ void rawinput::RawInputManager::devices_flush_output(bool optimized) {
     }
 
     // blocking routine
+    this->output_dirty.store(false, std::memory_order_release);
     this->devices_write_output_snapshot(false);
 }
 
@@ -2484,6 +2682,19 @@ rawinput::DeviceInfo rawinput::RawInputManager::get_device_info(const std::strin
     return info;
 }
 
+static std::pair<std::string_view, std::string_view> usb_hid_identity(std::string_view name) {
+    constexpr std::string_view prefix = R"(\\?\HID#VID_)";
+    if (!name.starts_with(prefix)) {
+        return {};
+    }
+    const auto instance = name.find('#', prefix.size());
+    const auto device_class = name.rfind('#');
+    if (instance == std::string_view::npos || device_class <= instance + 1) {
+        return {};
+    }
+    return {name.substr(0, instance), name.substr(device_class)};
+}
+
 rawinput::Device *rawinput::RawInputManager::devices_get(const std::string &name, bool updated) {
 
     // if the device name is empty, we do not even have to look for it
@@ -2495,53 +2706,89 @@ rawinput::Device *rawinput::RawInputManager::devices_get(const std::string &name
     // the returned pointer stays valid after unlock because devices is a std::list
     std::lock_guard<std::recursive_mutex> lock(this->devices_mutex);
 
-    // check if caller wants only updated devices
-    if (updated) {
+    auto it = this->device_by_name.find(name);
+    Device *device = it == this->device_by_name.end() ? nullptr : it->second;
 
-        // iterate the devices
-        for (auto &device : this->devices) {
-
-            // check if the device names match
-            if (device.name == name) {
-
-                // lock the device since we are messing with updated
-                device.mutex->lock();
-
-                // was the device updated?
-                if (device.updated) {
-
-                    // next call shouldn't trigger
-                    device.updated = false;
-
-                    // unlock the device
-                    device.mutex->unlock();
-
-                    // return the device
-                    return &device;
-
-                } else {
-
-                    // unlock the device again
-                    device.mutex->unlock();
-
-                    // return null since the device wasn't updated
+    if ((!device || device->type == DESTROYED) && hooks::mac_bridge::is_connected()) {
+        // Wine can assign a new instance ID to the same controller interface
+        // after a prefix migration. Reuse the saved binding only for a unique match.
+        const auto identity = usb_hid_identity(name);
+        if (!identity.first.empty()) {
+            Device *match = nullptr;
+            for (auto &candidate : this->devices) {
+                if (candidate.type != HID || usb_hid_identity(candidate.name) != identity) {
+                    continue;
+                }
+                if (match) {
                     return nullptr;
                 }
+                match = &candidate;
             }
-        }
-
-    } else {
-
-        // just the usual "lookup by name"
-        for (auto &device : this->devices) {
-            if (device.name == name) {
-                return &device;
-            }
+            device = match;
         }
     }
+    if (!device) {
+        return nullptr;
+    }
 
-    // device not found
-    return nullptr;
+    // check if caller wants only updated devices
+    if (updated) {
+        device->mutex->lock();
+        if (device->updated) {
+            device->updated = false;
+            device->mutex->unlock();
+            return device;
+        }
+        device->mutex->unlock();
+        return nullptr;
+    }
+
+    return device;
+}
+
+static std::string_view mac_bridge_light_identity(std::string_view name) {
+    if (!name.starts_with("mac-usbhid-") && !name.starts_with("mac-hid-")) {
+        return {};
+    }
+
+    const auto slot_separator = name.rfind('-');
+    const auto slot = name.substr(slot_separator + 1);
+    if (slot.empty() || slot.find_first_not_of("0123456789") != std::string_view::npos) {
+        return {};
+    }
+    return name.substr(0, slot_separator);
+}
+
+rawinput::Device *rawinput::RawInputManager::devices_get_light(const std::string &name) {
+    if (name.empty()) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::recursive_mutex> lock(this->devices_mutex);
+    const auto exact = this->device_by_name.find(name);
+    if (exact != this->device_by_name.end() && exact->second->type != DESTROYED) {
+        return exact->second;
+    }
+
+    // The last component of a saved MacBridge light ID is the shared memory slot.
+    // Other HID devices can change that slot between launches.
+    const auto identity = mac_bridge_light_identity(name);
+    if (identity.empty()) {
+        return exact == this->device_by_name.end() ? nullptr : exact->second;
+    }
+
+    Device *match = nullptr;
+    for (auto &device : this->devices) {
+        if (device.type != HID || device.hidInfo->driver != HIDDriver::MacBridge ||
+            mac_bridge_light_identity(device.name) != identity) {
+            continue;
+        }
+        if (match) {
+            return nullptr;
+        }
+        match = &device;
+    }
+    return match;
 }
 
 bool rawinput::RawInputManager::keyboard_combo_pressed(uint16_t first, uint16_t second) {

@@ -16,6 +16,7 @@
 #include "external/imgui/imgui_internal.h"
 #include "external/imgui/misc/cpp/imgui_stdlib.h"
 #include "hooks/audio/asio_driver_scan.h"
+#include "hooks/mac_bridge.h"
 #include "games/io.h"
 #include "games/sdvx/sdvx.h"
 #include "games/popn/popn.h"
@@ -1181,8 +1182,11 @@ namespace overlay::windows {
             }
 
             // grab current keyboard state
+            const bool use_mac_bridge = !cfg::CONFIGURATOR_STANDALONE && hooks::mac_bridge::is_connected();
             for (unsigned short int i = 0x01; i < 0xFF; i++) {
-                buttons_keyboard_state[i] = (GetAsyncKeyState(i) & 0x8000) != 0;
+                buttons_keyboard_state[i] = (use_mac_bridge && i >= 0x08)
+                    ? hooks::mac_bridge::is_host_vkey_down(static_cast<uint8_t>(i))
+                    : ((GetAsyncKeyState(i) & 0x8000) != 0);
             }
         }
         if (ImGui::IsItemHovered(ImGui::TOOLTIP_FLAGS)) {
@@ -1869,8 +1873,11 @@ namespace overlay::windows {
                 // these are async, and some keys generate multiple vKeys (e.g., VK_SHIFT, VK_LSHIFT)
                 // use care when iterating over the result (could result in torn reads)
                 bool keyboard_state_new[sizeof(buttons_keyboard_state)];
+                const bool use_mac_bridge = !cfg::CONFIGURATOR_STANDALONE && hooks::mac_bridge::is_connected();
                 for (size_t i = 0; i < sizeof(keyboard_state_new); i++) {
-                    keyboard_state_new[i] = (GetAsyncKeyState(i) & 0x8000) != 0;
+                    keyboard_state_new[i] = (use_mac_bridge && i >= 0x08)
+                        ? hooks::mac_bridge::is_host_vkey_down(static_cast<uint8_t>(i))
+                        : ((GetAsyncKeyState(i) & 0x8000) != 0);
                 }
 
                 // detect key presses

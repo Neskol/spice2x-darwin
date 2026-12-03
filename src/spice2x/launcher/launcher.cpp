@@ -86,6 +86,7 @@
 #include "hooks/input/dinput8/hook.h"
 #include "hooks/graphics/graphics.h"
 #include "hooks/lang.h"
+#include "hooks/mac_bridge.h"
 #include "hooks/networkhook.h"
 #include "hooks/icmphook_net.h"
 #include "hooks/nicspoof.h"
@@ -808,7 +809,8 @@ int main_implementation(int argc, char *argv[]) {
     if (options[launcher::Options::DisableNetworkFixes].value_bool()) {
         netfix_disable = true;
     }
-    if (options[launcher::Options::EnableICMPHook].value_bool()) {
+    if (options[launcher::Options::EnableICMPHook].value_bool() ||
+            hooks::mac_bridge::is_connected()) {
         icmphook_enable = true;
     }
     if (options[launcher::Options::EnableNICSpoof].is_active()) {
@@ -2681,6 +2683,8 @@ int main_implementation(int argc, char *argv[]) {
     if (nicspoof_cfg.mode != NicSpoofMode::Off) {
         nicspoof_configure(nicspoof_cfg);
         nicspoof_init();
+    } else if (hooks::mac_bridge::is_connected()) {
+        hooks::mac_bridge::install_network_hooks();
     }
 
     // ICMP emulation (opt-in; after tunnel so hooks do not collide)

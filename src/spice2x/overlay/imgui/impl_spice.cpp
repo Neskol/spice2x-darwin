@@ -14,6 +14,7 @@
 #include "util/time.h"
 #include "util/utils.h"
 #include "hooks/graphics/graphics.h"
+#include "hooks/mac_bridge.h"
 
 #define DEBUG_VERBOSE 0
 
@@ -271,7 +272,7 @@ static void ImGui_ImplSpice_UpdateMousePos() {
 
         // set OS mouse position if requested
         auto &io = ImGui::GetIO();
-        if (io.WantSetMousePos) {
+        if (io.WantSetMousePos && !hooks::mac_bridge::is_connected()) {
             POINT pos {
                 .x = static_cast<long>(io.MousePos.x),
                 .y = static_cast<long>(io.MousePos.y),
@@ -280,6 +281,15 @@ static void ImGui_ImplSpice_UpdateMousePos() {
             ::SetCursorPos(
                     static_cast<int>(pos.x / io.DisplaySize.x * window_size.x),
                     static_cast<int>(pos.y / io.DisplaySize.y * window_size.y));
+        }
+
+        // In native MacBridge viewport mode, use synthetic client coordinates directly
+        // without polling GetForegroundWindow() or GetCursorPos().
+        if (POINT mb_pos {}; !cfg::CONFIGURATOR_STANDALONE && hooks::mac_bridge::get_main_cursor_pos(g_hWnd, &mb_pos)) {
+            io.MousePos = ImVec2(
+                    (float) mb_pos.x * io.DisplaySize.x / window_size.x,
+                    (float) mb_pos.y * io.DisplaySize.y / window_size.y);
+            return;
         }
 
         const auto active_window = ::GetForegroundWindow();
@@ -336,7 +346,7 @@ static void ImGui_ImplSpice_UpdateMousePos() {
             io.MousePos.y = tp.y * io.DisplaySize.y / window_size.y;
 
             // update cursor position
-            if (!tp.mouse) {
+            if (!tp.mouse && !hooks::mac_bridge::is_connected()) {
                 pos.x = static_cast<long>(io.MousePos.x);
                 pos.y = static_cast<long>(io.MousePos.y);
                 ::ClientToScreen(g_hWnd, &pos);
@@ -447,8 +457,8 @@ void ImGui_ImplSpice_NewFrame() {
 
     // apply windows mouse buttons
     if (accept_new_input && drive_input_from_rawinput) {
-        g_MouseDown[ImGuiMouseButton_Left] |= get_async_primary_mouse();
-        g_MouseDown[ImGuiMouseButton_Right] |= get_async_secondary_mouse();
+        g_MouseDown[ImGuiMouseButton_Left] |= get_async_primary_mouse() || hooks::mac_bridge::is_main_left_down();
+        g_MouseDown[ImGuiMouseButton_Right] |= get_async_secondary_mouse() || hooks::mac_bridge::is_main_right_down();
         g_MouseDown[ImGuiMouseButton_Middle] |= (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
     }
 
@@ -507,6 +517,14 @@ void ImGui_ImplSpice_NewFrame() {
                 }
                 default:
                     break;
+            }
+        }
+    }
+
+    if (accept_new_input && drive_input_from_rawinput && hooks::mac_bridge::is_connected()) {
+        for (size_t vKey = 1; vKey < VKEY_MAX; vKey++) {
+            if (hooks::mac_bridge::is_host_vkey_down(static_cast<uint8_t>(vKey))) {
+                g_KeysDown[vKey] = true;
             }
         }
     }

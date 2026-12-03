@@ -9,6 +9,7 @@
 #include "hooks/audio/util.h"
 #include "hooks/audio/backends/wasapi/util.h"
 #include "hooks/audio/implementations/asio.h"
+#include "hooks/audio/implementations/coreaudio_bridge.h"
 #include "hooks/audio/implementations/wave_out.h"
 //#include "util/co_task_mem_ptr.h"
 #include "util/utils.h"
@@ -77,6 +78,10 @@ IAudioClient *wrap_audio_client(IAudioClient *audio_client) {
                 break;
             case hooks::audio::Backend::WaveOut:
                 backend = new WaveOutBackend();
+                break;
+            case hooks::audio::Backend::CoreAudio:
+                backend = new CoreAudioBridgeBackend();
+                requires_dummy = true;
                 break;
             default:
                 break;

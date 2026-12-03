@@ -663,6 +663,9 @@ namespace overlay::windows {
                                 case rawinput::HIDDriver::PacDrive:
                                     ImGui::Text("Driver: PacDrive");
                                     break;
+                                case rawinput::HIDDriver::MacBridge:
+                                    ImGui::Text("Driver: MacBridge (IOHID)");
+                                    break;
                                 default:
                                     ImGui::Text("Driver: Default");
                                     break;

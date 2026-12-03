@@ -46,6 +46,7 @@ struct CaptureData {
 };
 
 HWND TDJ_SUBSCREEN_WINDOW = nullptr;
+HWND SDVX_MAIN_WINDOW = nullptr;
 HWND SDVX_SUBSCREEN_WINDOW = nullptr;
 HWND GFDM_SUBSCREEN_WINDOW = nullptr;
 static HWND GFDM_LEFT_WINDOW = nullptr;
@@ -745,6 +746,9 @@ static HWND WINAPI CreateWindowExA_hook(DWORD dwExStyle, LPCSTR lpClassName, LPC
     }
 
     // hook for preventing the closing of subscreen window
+    if (is_sdvx_main_window) {
+        SDVX_MAIN_WINDOW = result;
+    }
     if (is_sdvx_sub_window) {
         SDVX_SUBSCREEN_WINDOW = result;
         graphics_hook_subscreen_window(SDVX_SUBSCREEN_WINDOW);

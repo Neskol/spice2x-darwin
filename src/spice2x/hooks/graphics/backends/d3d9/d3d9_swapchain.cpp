@@ -143,6 +143,7 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3DSwapChain9::Present(const RECT *pSourc
     }
     if (should_run_hooks) {
         sdk::d3d9::present_complete(pDev->pReal, result);
+        graphics_d3d9_pace_present();
     }
     CHECK_RESULT(result);
 }
@@ -162,7 +163,14 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3DSwapChain9::GetRasterStatus(D3DRASTER_
     CHECK_RESULT(pReal->GetRasterStatus(pRasterStatus));
 }
 HRESULT STDMETHODCALLTYPE WrappedIDirect3DSwapChain9::GetDisplayMode(D3DDISPLAYMODE *pMode) {
-    CHECK_RESULT(pReal->GetDisplayMode(pMode));
+    HRESULT hr = pReal->GetDisplayMode(pMode);
+    if (SUCCEEDED(hr) && pMode != nullptr) {
+        const UINT override_hz = graphics_d3d9_kfc_refresh_override_hz(0);
+        if (override_hz > 0 && pMode->RefreshRate < override_hz) {
+            pMode->RefreshRate = override_hz;
+        }
+    }
+    CHECK_RESULT(hr);
 }
 HRESULT STDMETHODCALLTYPE WrappedIDirect3DSwapChain9::GetDevice(IDirect3DDevice9 **ppDevice) {
     if (ppDevice == nullptr) {
@@ -203,5 +211,12 @@ HRESULT STDMETHODCALLTYPE WrappedIDirect3DSwapChain9::GetDisplayModeEx(D3DDISPLA
         D3DDISPLAYROTATION *pRotation)
 {
     assert(is_d3d9ex);
-    CHECK_RESULT(static_cast<IDirect3DSwapChain9Ex *>(pReal)->GetDisplayModeEx(pMode, pRotation));
+    HRESULT hr = static_cast<IDirect3DSwapChain9Ex *>(pReal)->GetDisplayModeEx(pMode, pRotation);
+    if (SUCCEEDED(hr) && pMode != nullptr) {
+        const UINT override_hz = graphics_d3d9_kfc_refresh_override_hz(0);
+        if (override_hz > 0 && pMode->RefreshRate < override_hz) {
+            pMode->RefreshRate = override_hz;
+        }
+    }
+    CHECK_RESULT(hr);
 }

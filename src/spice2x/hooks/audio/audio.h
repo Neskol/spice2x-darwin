@@ -15,6 +15,7 @@ namespace hooks::audio {
     enum class Backend {
         Asio,
         WaveOut,
+        CoreAudio,
     };
 
     // surround-to-stereo downmix algorithm
@@ -64,6 +65,8 @@ namespace hooks::audio {
             return Backend::Asio;
         } else if (_stricmp(value, "waveout") == 0) {
             return Backend::WaveOut;
+        } else if (_stricmp(value, "coreaudio") == 0) {
+            return Backend::CoreAudio;
         }
 
         return std::nullopt;

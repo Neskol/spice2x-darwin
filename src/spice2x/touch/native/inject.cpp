@@ -29,6 +29,18 @@ namespace nativetouch::inject {
     static decltype(InitializeTouchInjection) *InitializeTouchInjection_ptr = nullptr;
     static decltype(InjectTouchInput) *InjectTouchInput_ptr = nullptr;
 
+    struct SoftwareTouchFrame {
+        POINT position {};
+        DWORD flags = 0;
+        DWORD timestamp = 0;
+        bool valid = false;
+    };
+
+    static bool software_injection = false;
+    static int software_touch_handle_token = 0;
+    static std::mutex software_touch_mutex;
+    static SoftwareTouchFrame software_touch_frame;
+
     // state for the single synthetic touch contact
     struct ContactState {
         ContactOwner owner = ContactOwner::None;
@@ -147,9 +159,51 @@ namespace nativetouch::inject {
         return is_published_touch_window(window);
     }
 
-    // submit one synthetic contact frame to Windows touch injection
+    // submit one synthetic contact frame to Windows touch injection (or software WM_TOUCH fallback)
+    static bool inject_software_touch_frame(POINT position, POINTER_FLAGS pointer_flags) {
+        HWND target_window = contact_state.input_window;
+        if (target_window == nullptr) {
+            target_window = get_injection_window();
+        }
+        if (target_window == nullptr || !IsWindow(target_window)) {
+            return false;
+        }
+
+        DWORD touch_flags = 0;
+        if (pointer_flags & POINTER_FLAG_DOWN) {
+            touch_flags = TOUCHEVENTF_DOWN | TOUCHEVENTF_INRANGE | TOUCHEVENTF_PRIMARY;
+        } else if (pointer_flags & POINTER_FLAG_UPDATE) {
+            touch_flags = TOUCHEVENTF_MOVE | TOUCHEVENTF_INRANGE | TOUCHEVENTF_PRIMARY;
+        } else if (pointer_flags & POINTER_FLAG_UP) {
+            touch_flags = TOUCHEVENTF_UP | TOUCHEVENTF_PRIMARY;
+        } else {
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(software_touch_mutex);
+            software_touch_frame.position = position;
+            software_touch_frame.flags = touch_flags;
+            software_touch_frame.timestamp = GetTickCount();
+            software_touch_frame.valid = true;
+        }
+
+        const LPARAM touch_handle = reinterpret_cast<LPARAM>(&software_touch_handle_token);
+        SendMessageW(target_window, WM_TOUCH, MAKEWPARAM(1, 0), touch_handle);
+
+        {
+            std::lock_guard<std::mutex> lock(software_touch_mutex);
+            software_touch_frame.valid = false;
+        }
+        return true;
+    }
+
     static bool inject_touch_frame(
             POINT position, POINTER_FLAGS pointer_flags, bool retry_if_not_ready = false) {
+        if (software_injection) {
+            return inject_software_touch_frame(position, pointer_flags);
+        }
+
         POINTER_TOUCH_INFO contact {};
         contact.pointerInfo.pointerType = PT_TOUCH;
         contact.pointerInfo.pointerId = 0;
@@ -436,16 +490,17 @@ namespace nativetouch::inject {
         }
 
         // call original
-        const auto result = RegisterTouchWindow_orig(window, flags);
+        const auto result = RegisterTouchWindow_orig ? RegisterTouchWindow_orig(window, flags) : FALSE;
+        const auto attach_ok = result || software_injection;
 
-        if (result && is_published_touch_window(window)) {
+        if (attach_ok && is_published_touch_window(window)) {
             // attach but don't register for touch messages
             // (we're already in the middle of RegisterTouchWindow as a result
             // of the game calling it)
             attach_window(window);
         }
 
-        return result;
+        return software_injection ? TRUE : result;
     }
 
     static void clear_touch_injection_functions() {
@@ -453,7 +508,49 @@ namespace nativetouch::inject {
         InjectTouchInput_ptr = nullptr;
     }
 
-    // load and initialize Windows 8 touch injection without a static API dependency
+    bool is_software_injection() {
+        return software_injection;
+    }
+
+    bool is_software_touch_handle(HANDLE touch_input) {
+        return software_injection &&
+            touch_input == reinterpret_cast<HANDLE>(&software_touch_handle_token);
+    }
+
+    bool fill_software_touch_input(
+            HANDLE touch_input, UINT count, tagTOUCHINPUT *inputs, int cb_size) {
+        if (!is_software_touch_handle(touch_input) ||
+            count < 1 || inputs == nullptr ||
+            cb_size != static_cast<int>(sizeof(TOUCHINPUT))) {
+            return false;
+        }
+
+        SoftwareTouchFrame frame {};
+        {
+            std::lock_guard<std::mutex> lock(software_touch_mutex);
+            if (!software_touch_frame.valid) {
+                return false;
+            }
+            frame = software_touch_frame;
+        }
+
+        auto &point = inputs[0];
+        point = {};
+        point.x = frame.position.x * 100;
+        point.y = frame.position.y * 100;
+        point.hSource = reinterpret_cast<HANDLE>(&software_touch_handle_token);
+        point.dwID = 0;
+        point.dwFlags = frame.flags;
+        point.dwMask = 0;
+        point.dwTime = frame.timestamp;
+        point.dwExtraInfo = 0;
+        point.cxContact = 0;
+        point.cyContact = 0;
+        return true;
+    }
+
+    // load and initialize Windows 8 touch injection without a static API dependency;
+    // on Wine / Windows 7 where InjectTouchInput is missing, fall back to direct WM_TOUCH dispatch
     bool initialize_touch_injection() {
         std::call_once(initialization_once, [] {
             initialize_synthetic_touch();
@@ -467,15 +564,15 @@ namespace nativetouch::inject {
             // load all APIs from user32 without adding static imports
             //
             // note that these are expected to be present in Windows 8 and above;
-            // however, on WINE, touch implementation remains in Windows 7 era
-            // and therefore the hooks below will fail, hence the fallback to
-            // legacy wintouchemu code
+            // on WINE, touch injection APIs are missing so enable direct WM_TOUCH synthesis
             const auto user32 = libutils::load_library("user32.dll");
             InitializeTouchInjection_ptr = libutils::try_proc<decltype(InitializeTouchInjection_ptr)>(
                 user32, "InitializeTouchInjection");
             if (InitializeTouchInjection_ptr == nullptr) {
-                log_warning(
-                    "touch::native", "InitializeTouchInjection unavailable; mouse touch injection disabled");
+                software_injection = true;
+                log_info(
+                    "touch::native",
+                    "InitializeTouchInjection unavailable; using software WM_TOUCH fallback");
                 return;
             }
 
@@ -483,8 +580,10 @@ namespace nativetouch::inject {
                 user32, "InjectTouchInput");
             if (InjectTouchInput_ptr == nullptr) {
                 clear_touch_injection_functions();
-                log_warning(
-                    "touch::native", "InjectTouchInput unavailable; mouse touch injection disabled");
+                software_injection = true;
+                log_info(
+                    "touch::native",
+                    "InjectTouchInput unavailable; using software WM_TOUCH fallback");
                 return;
             }
 
@@ -493,12 +592,17 @@ namespace nativetouch::inject {
                 log_warning(
                     "touch::native", "failed to initialize mouse touch injection: {}", GetLastError());
                 clear_touch_injection_functions();
+                software_injection = true;
+                log_info(
+                    "touch::native",
+                    "mouse touch injection init failed; using software WM_TOUCH fallback");
                 return;
             }
 
             log_misc("touch::native", "mouse touch injection initialized");
         });
-        return InitializeTouchInjection_ptr != nullptr && InjectTouchInput_ptr != nullptr;
+        return software_injection ||
+            (InitializeTouchInjection_ptr != nullptr && InjectTouchInput_ptr != nullptr);
     }
 
     // install injection support for touch windows registered by the game module

@@ -2082,7 +2082,8 @@ static const std::vector<OptionDefinition> OPTION_DEFINITIONS = std::invoke([]()
         .category = "Audio Conversion",
         .elements = {
             {"asio", "ASIO"},
-            {"waveout", "broken, do not use"}
+            {"waveout", "broken, do not use"},
+            {"coreaudio", "CoreAudio shared-memory bridge"}
         },
     };
     c[launcher::Options::AsioDriverId] = {

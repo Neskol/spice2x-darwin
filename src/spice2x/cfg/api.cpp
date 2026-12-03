@@ -4,6 +4,8 @@
 #include <optional>
 
 #include "games/io.h"
+#include "cfg/configurator.h"
+#include "hooks/mac_bridge.h"
 #include "launcher/superexit.h"
 #include "misc/eamuse.h"
 #include "rawinput/rawinput.h"
@@ -150,7 +152,13 @@ GameAPI::Buttons::State GameAPI::Buttons::get_button_state(
             if (vkey == INVALID_VKEY) {
                 state = BUTTON_NOT_PRESSED;
             } else {
-                state = (GetAsyncKeyState(vkey) & 0x8000) ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
+                const bool use_mac_bridge = !cfg::CONFIGURATOR_STANDALONE
+                    && hooks::mac_bridge::is_connected()
+                    && vkey >= 0x08;
+                const bool down = use_mac_bridge
+                    ? hooks::mac_bridge::is_host_vkey_down(static_cast<uint8_t>(vkey))
+                    : ((GetAsyncKeyState(vkey) & 0x8000) != 0);
+                state = down ? BUTTON_PRESSED : BUTTON_NOT_PRESSED;
             }
 
             // invert
@@ -1066,6 +1074,7 @@ void GameAPI::Lights::writeLight(rawinput::RawInputManager *manager, rawinput::D
 
     // enable output
     device->output_enabled = true;
+    bool output_changed = false;
 
     // check type
     switch (device->type) {
@@ -1080,6 +1089,7 @@ void GameAPI::Lights::writeLight(rawinput::RawInputManager *manager, rawinput::D
                     if (button_states[index] != new_state) {
                         button_states[index] = new_state;
                         device->output_pending = true;
+                        output_changed = true;
                     }
                     button_found = true;
                     break;
@@ -1095,6 +1105,7 @@ void GameAPI::Lights::writeLight(rawinput::RawInputManager *manager, rawinput::D
                     if (*cur_state != value) {
                         *cur_state = value;
                         device->output_pending = true;
+                        output_changed = true;
                     }
                 }
             }
@@ -1106,6 +1117,7 @@ void GameAPI::Lights::writeLight(rawinput::RawInputManager *manager, rawinput::D
                 device->sextetInfo->light_state[index] = value > 0;
                 device->sextetInfo->push_light_state();
                 device->output_pending = true;
+                output_changed = true;
             } else {
                 log_warning("api", "invalid sextet light index: {}", index);
             }
@@ -1115,6 +1127,7 @@ void GameAPI::Lights::writeLight(rawinput::RawInputManager *manager, rawinput::D
             if (index < rawinput::PIUIO::PIUIO_MAX_NUM_OF_LIGHTS) {
                 device->piuioDev->SetLight(index, value > 0);
                 device->output_pending = true;
+                output_changed = true;
             } else {
                 log_warning("api", "invalid piuio light index: {}", index);
             }
@@ -1124,6 +1137,7 @@ void GameAPI::Lights::writeLight(rawinput::RawInputManager *manager, rawinput::D
             if (index < rawinput::SmxStageDevice::TOTAL_LIGHT_COUNT) {
                 device->smxstageInfo->SetLightByIndex(index, static_cast<uint8_t>(value*255.f));
                 device->output_pending = true;
+                output_changed = true;
             } else {
                 log_warning("api", "invalid smx stage light index: {}", index);
             }
@@ -1133,6 +1147,7 @@ void GameAPI::Lights::writeLight(rawinput::RawInputManager *manager, rawinput::D
             if (index < rawinput::SmxDedicabDevice::LIGHTS_COUNT) {
                 device->smxdedicabInfo->SetLightByIndex(index, static_cast<uint8_t>(value * 255.f));
                 device->output_pending = true;
+                output_changed = true;
             } else {
                 log_warning("api", "invalid SMX dedicab light index: {}", index);
             }
@@ -1156,6 +1171,9 @@ void GameAPI::Lights::writeLight(rawinput::RawInputManager *manager, rawinput::D
 
     // unlock device
     device->mutex->unlock();
+    if (output_changed && manager != nullptr) {
+        manager->mark_output_dirty();
+    }
 }
 
 void GameAPI::Lights::writeLight(rawinput::RawInputManager *manager, Light &light, float value) {
@@ -1168,7 +1186,7 @@ void GameAPI::Lights::writeLight(rawinput::RawInputManager *manager, Light &ligh
 
     // get device
     auto &devid = light.getDeviceIdentifier();
-    auto device = manager->devices_get(devid, false);
+    auto device = manager->devices_get_light(devid);
 
     // check device
     if (device) {
